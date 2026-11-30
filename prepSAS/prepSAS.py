@@ -109,7 +109,7 @@ class Converter:
                 df['dt'] = df.d.astype(str) + df.t.astype(str).apply(lambda y: y.zfill(9)) + '000'
                 timestamps = pd.to_datetime(df['dt'], format='%Y%j%H%M%S%f', utc=True, errors='coerce')
                 timestamps[(timestamps < datetime(2020, 1, 1, tzinfo=timezone.utc)) |
-                           (datetime.utcnow().astimezone(timezone.utc) < timestamps)] = pd.NaT
+                           (datetime.now().astimezone(timezone.utc) < timestamps)] = pd.NaT
                 # logger.debug(f'timestamp in {time() - tic:.3f} s')
                 data.append(pd.DataFrame({'timestamp': timestamps, 'header': headers, 'frame': frames}))
         if not data:

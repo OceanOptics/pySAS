@@ -22,13 +22,17 @@ import json
 from pathlib import Path
 import re
 from struct import error as StructError, unpack
+import sys
 import zipfile
-from typing import Optional
+from typing import Iterable, Optional
 
 from pySatlantic.instrument import Instrument
 
 
 MIN_TIMESTAMP = datetime(2020, 1, 1, tzinfo=timezone.utc)
+UNAVAILABLE_HEADER_PATTERN = re.compile(
+    rb"(?:SAT[A-Z]{2,4}\d{3,5}|UMTWR|\$GP[A-Z]{3})"
+)
 
 
 def format_bytes(size: int) -> str:
@@ -101,6 +105,134 @@ def decode_timestamp(suffix: bytes, latest: datetime) -> datetime | None:
         return None
 
 
+def declared_frame_header(calibration_file: Path) -> str | None:
+    """Read the frame header declared by a Satlantic .cal or .tdf file."""
+    content = calibration_file.read_text(encoding="latin-1")
+    variable_length = re.search(
+        r"(?im)^\s*VLF_INSTRUMENT\s+([^\s']+)", content
+    )
+    if variable_length:
+        return variable_length.group(1)
+
+    instrument = re.search(r"(?im)^\s*INSTRUMENT\s+([^\s']+)", content)
+    serial_number = re.search(r"(?im)^\s*SN\s+([^\s']+)", content)
+    if instrument and serial_number:
+        return instrument.group(1) + serial_number.group(1)
+    return None
+
+
+def calibration_family(header: str, calibration: object) -> str | None:
+    """Return the instrument family represented by a loaded frame header."""
+    if header.startswith("$GP"):
+        return "GPS"
+    if header.startswith("UMTWR"):
+        return "UMTWR"
+    if header.startswith("SATTHS"):
+        return "THS"
+    group = str(getattr(calibration, "core_groupname", None) or "").upper()
+    if group in {"LT", "LI", "ES"}:
+        return group.title()
+    if header.startswith(("SATHSE", "SATHED")):
+        return "Es"
+    return None
+
+
+def print_calibration_inventory(
+    cal_path: Path, parser: Instrument, stream=None,
+) -> None:
+    """Display definition files, the headers they loaded, and missing families."""
+    if stream is None:
+        stream = sys.stdout
+    calibration_files = sorted(
+        path for path in cal_path.iterdir()
+        if path.is_file() and path.suffix.lower() in {".cal", ".tdf"}
+    )
+    mapped_headers = set()
+    loaded_families = set()
+
+    print(f"Calibration definitions in {cal_path}:", file=stream)
+    if not calibration_files:
+        print("  No .cal or .tdf files found.", file=stream)
+    for path in calibration_files:
+        header = declared_frame_header(path)
+        if header is not None and header in parser.cal:
+            mapped_headers.add(header)
+            family = calibration_family(header, parser.cal[header])
+            if family is not None:
+                loaded_families.add(family)
+            family_text = f" ({family})" if family is not None else ""
+            print(f"  {path.name} -> {header}{family_text}", file=stream)
+        else:
+            declared = header if header is not None else "no frame header found"
+            print(f"  {path.name} -> {declared} (not loaded)", file=stream)
+
+    for header in sorted(set(parser.cal) - mapped_headers):
+        family = calibration_family(header, parser.cal[header])
+        if family is not None:
+            loaded_families.add(family)
+        family_text = f" ({family})" if family is not None else ""
+        print(f"  Loaded header without a matching file: {header}{family_text}", file=stream)
+
+    required_families = ("Lt", "Li", "Es", "GPS", "UMTWR", "THS")
+    missing = [family for family in required_families if family not in loaded_families]
+    if missing:
+        print(
+            "WARNING: Missing loaded calibration/definition(s) for: "
+            + ", ".join(missing),
+            file=stream,
+        )
+
+
+def find_unavailable_headers(
+    raw: bytes,
+    available_headers: Iterable[str],
+    candidate_spans: Iterable[tuple[int, int]] | None = None,
+) -> list[dict]:
+    """Find likely undefined headers, optionally limited to failed candidate frames."""
+    available = {header.encode("ascii") for header in available_headers}
+    spans = sorted(candidate_spans) if candidate_spans is not None else None
+    span_index = 0
+    counts = Counter()
+    examples = defaultdict(list)
+    for match in UNAVAILABLE_HEADER_PATTERN.finditer(raw):
+        if spans is not None:
+            while span_index < len(spans) and spans[span_index][1] <= match.start():
+                span_index += 1
+            if span_index == len(spans):
+                break
+            start, end = spans[span_index]
+            if not start <= match.start() < end:
+                continue
+        candidate = match.group()
+        if candidate in available:
+            continue
+        header = candidate.decode("ascii")
+        counts[header] += 1
+        if len(examples[header]) < 5:
+            examples[header].append(match.start())
+    return [
+        {"header": header, "occurrences": counts[header], "offsets": examples[header]}
+        for header in sorted(counts)
+    ]
+
+
+def print_unavailable_header_warnings(report: dict, stream=None) -> None:
+    """Print suspected unconfigured frame headers found while inspecting a raw file."""
+    if stream is None:
+        stream = sys.stdout
+    unavailable = report.get("unavailable_headers", [])
+    if not unavailable:
+        return
+    print("WARNING: Suspected frame headers without a loaded definition:", file=stream)
+    for item in unavailable:
+        # offsets = ", ".join(f"{offset:,}" for offset in item["offsets"])
+        print(
+            f"  {item['header']}: {item['occurrences']:,} occurrence(s)",
+            # f"first byte offsets: {offsets}",
+            file=stream,
+        )
+
+
 def extract_sip(sip_path: Path, output_dir: Optional[Path] = None) -> Path:
     """Extract a Satlantic SIP archive to a directory and return the calibration path."""
     if output_dir is None:
@@ -131,7 +263,7 @@ def inspect(raw_path: Path, cal_path: Path, bucket_minutes: int | None = None) -
     headers = sorted((name.encode("ascii") for name in calibrations), key=len, reverse=True)
     if not headers:
         raise ValueError("Calibration contains no frame headers")
-
+    raw = raw_path.read_bytes()
     raw = raw_path.read_bytes()
     pattern = re.compile(b"(" + b"|".join(re.escape(header) for header in headers) + b")")
     matches = list(pattern.finditer(raw))
@@ -140,6 +272,7 @@ def inspect(raw_path: Path, cal_path: Path, bucket_minutes: int | None = None) -
     by_bucket = defaultdict(Counter) if bucket_minutes is not None else None
     totals = Counter()
     examples = defaultdict(list)
+    invalid_candidate_spans = []
     first_time = last_time = None
 
     for i, match in enumerate(matches):
@@ -160,6 +293,8 @@ def inspect(raw_path: Path, cal_path: Path, bucket_minutes: int | None = None) -
             issues.append("parse")
 
         status = "valid" if not issues else "invalid"
+        if status == "invalid":
+            invalid_candidate_spans.append((match.start(), end))
         for counts in (totals, by_header[header]):
             counts["candidates"] += 1
             counts[status] += 1
@@ -185,6 +320,9 @@ def inspect(raw_path: Path, cal_path: Path, bucket_minutes: int | None = None) -
                     "parse_error": parse_error,
                 })
 
+    unavailable_headers = find_unavailable_headers(
+        raw, calibrations, invalid_candidate_spans,
+    )
     report = {
         "raw_file": str(raw_path), "calibration": str(cal_path),
         "raw_bytes": len(raw), "leading_unmatched_bytes": matches[0].start() if matches else len(raw),
@@ -192,6 +330,7 @@ def inspect(raw_path: Path, cal_path: Path, bucket_minutes: int | None = None) -
         "last_timestamp": last_time.isoformat() if last_time else None,
         "totals": dict(totals),
         "by_header": {k: dict(v) for k, v in sorted(by_header.items())},
+        "unavailable_headers": unavailable_headers,
         "examples": dict(examples),
     }
     if by_bucket is not None:
@@ -681,6 +820,7 @@ def print_report(report: dict) -> None:
                   f"frame {example['frame_bytes']} bytes, expected {expected}, "
                   f"time {example['timestamp']}; {example['parse_error']}")
     print("\nCandidate counts are provisional; a damaged payload may contain a header-like byte sequence.")
+    print_unavailable_header_warnings(report)
 
 
 def plan_inputs(raw_path: Path, output_path: Path | None, figures: bool,
@@ -743,11 +883,27 @@ def main() -> None:
         arg.error("--no-stitch-fragments requires --recover-output")
     if args.audit and not args.recover_output:
         arg.error("--audit requires --recover-output")
-    jobs, is_directory = plan_inputs(args.raw, args.recover_output, args.figures, args.audit)
+    try:
+        jobs, is_directory = plan_inputs(args.raw, args.recover_output, args.figures, args.audit)
+    except (FileNotFoundError, FileExistsError, ValueError, NotADirectoryError, IsADirectoryError) as error:
+        arg.error(str(error))
+    except TypeError as error:
+        arg.error(f"Invalid input: {error}")
+    except Exception as error:
+        arg.error(f"Unexpected error: {error}")
     extract_calibration(args.calibration)
+    calibration_parser = Instrument(str(args.calibration))
+    print_calibration_inventory(
+        args.calibration, calibration_parser,
+        stream=sys.stderr if args.json else sys.stdout,
+    )
     results = []
     for source, target in jobs:
         report = inspect(source, args.calibration, args.bucket_minutes)
+        if args.json or (is_directory and args.bucket_minutes is None):
+            print_unavailable_header_warnings(
+                report, stream=sys.stderr if args.json else sys.stdout,
+            )
         recovery, provenance = (recover(source, args.calibration, target, report,
                                         args.stitch_fragments, args.audit)
                                 if target is not None else (None, None))

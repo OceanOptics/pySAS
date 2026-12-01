@@ -7,4 +7,4 @@ pyserial~=3.5
 pysolar==0.11
 pytz~=2024.1
 ubxtranslator~=0.2.5
-pySatlantic==0.4.2
+pySatlantic~=0.4.3
